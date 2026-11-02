@@ -1,0 +1,55 @@
+{
+ "version": 3,
+ "background_color": [
+  255,
+  0,
+  255,
+  255
+ ],
+ "background_mode": 0,
+ "background_margin": 0.0,
+ "background_margin_feather": 0.0,
+ "stabilization": {
+  "fov": 1.0,
+  "method": "Default",
+  "smoothing_params": [
+   {
+    "name": "smoothness",
+    "value": 0.5
+   },
+   {
+    "name": "smoothness_pitch",
+    "value": 0.5
+   },
+   {
+    "name": "smoothness_yaw",
+    "value": 0.5
+   },
+   {
+    "name": "smoothness_roll",
+    "value": 0.5
+   },
+   {
+    "name": "per_axis",
+    "value": 0.0
+   },
+   {
+    "name": "trim_range_only",
+    "value": 1.0
+   },
+   {
+    "name": "max_smoothness",
+    "value": 1.0
+   },
+   {
+    "name": "alpha_0_1s",
+    "value": 0.1
+   }
+  ],
+  "adaptive_zoom_window": 0,
+  "adaptive_zoom_method": 1,
+  "lens_correction_amount": 1.0,
+  "horizon_lock_amount": 0.0,
+  "max_zoom": null
+ }
+}

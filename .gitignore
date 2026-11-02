@@ -1,0 +1,9 @@
+*.mov
+*.mp4
+*.png
+*.jpg
+*.npy
+*.npz
+*.tflite
+*.log
+__pycache__/
