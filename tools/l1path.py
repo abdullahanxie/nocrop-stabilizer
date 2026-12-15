@@ -1,4 +1,4 @@
-"""L1-optimal camera path (Grundmann et al. 2011, the YouTube stabilizer): minimise |vel|,|acc|,|jerk| of the
+"""Smooth camera path: minimise |vel|,|acc|,|jerk| of the
 stabilised path subject to a per-frame bound on the correction (= how much border must be filled)."""
 import numpy as np
 from scipy.optimize import linprog

@@ -71,7 +71,7 @@ graded clip (your edit) ─┘
    - `prep.py` makes 960×540 proxies and per-frame border masks from the key.
    - `seg.py` makes person masks with the MediaPipe selfie segmenter.
    - `motion2.py` tracks background and subject motion separately.
-   - `path.py` computes a residual L1-optimal camera path (Grundmann et al., 2011).
+   - `path.py` plans a smooth residual camera path (a small correction on top of the gyro).
 3. **Real-pixel border fill** (`render.py`). Every exposed border pixel is taken from a
    neighbouring frame (up to ±15 frames). On top of that:
    - Each edge gets its own homography, so near-ground parallax lines up.
@@ -223,7 +223,6 @@ python tools/batch.py shots.json cpu --only=bike_road   # just one shot
 - [Gyroflow](https://github.com/gyroflow/gyroflow): gyro stabilisation, lens profiles, rolling-shutter correction (GPL-3.0)
 - [ProPainter](https://github.com/sczhou/ProPainter) (Zhou et al., ICCV 2023): video inpainting (NTU S-Lab License 1.0, **non-commercial**)
 - [MediaPipe](https://github.com/google/mediapipe): selfie segmenter (Apache-2.0)
-- M. Grundmann, V. Kwatra, I. Essa. *Auto-Directed Video Stabilization with Robust L1 Optimal Camera Paths.* CVPR 2011.
 
 These tools are called as separate programs and are not bundled here. Their own licences
 apply. ProPainter's licence does not allow commercial use, so check it before using
