@@ -138,13 +138,33 @@ def read_frame():
 
 EDGE = np.zeros((H, W), bool)
 _b = int(0.3 * min(W, H)); EDGE[:_b] = EDGE[-_b:] = True; EDGE[:, :_b] = EDGE[:, -_b:] = True
-KD = max(5, int(round(8 * W / 3840)) * 2 + 1)   # key border + Lanczos fringe: 9 px at 1080p, 17 px at 4K
+RIM = np.zeros((H, W), bool); _r = max(4, W // 240); RIM[:_r] = RIM[-_r:] = True; RIM[:, :_r] = RIM[:, -_r:] = True
+KD = 21 if W < 3840 else 25   # key border margin; the half-width chroma's Lanczos footprint reaches ~8 luma px   # key border + Lanczos fringe: 9 px at 1080p, 17 px at 4K
+def key_from_border(k):
+    """keep only the key-coloured components that touch the frame border (+ anything inside EDGE, as before)."""
+    k8 = k.astype(np.uint8)
+    n, lab = cv2.connectedComponents(k8, connectivity=8)
+    if n <= 1: return k
+    border = np.unique(np.concatenate([lab[0], lab[-1], lab[:, 0], lab[:, -1]]))
+    keep = np.zeros(n, bool); keep[border] = True; keep[0] = False
+    return keep[lab] | (k & EDGE)
+
 def key_valid(Y, U, V):
     """uint8 255 where the frame has real image; 0 on the Gyroflow key border (+ Lanczos fringe)."""
     if not a.keyed:
         return None
     k = (np.abs(U.astype(np.int16) - 962) < 40) & (np.abs(V.astype(np.int16) - 962) < 40)
-    k = np.repeat(k, 2, axis=1) & (np.abs(Y.astype(np.int16) - 942) < 60) & EDGE
+    k = np.repeat(k, 2, axis=1) & (np.abs(Y.astype(np.int16) - 942) < 60)
+    # key = magenta regions connected to the frame border (the gyro border can reach far past 30% of the frame
+    # on fast swings; a fixed edge band left its inner part counted as real image -> magenta leaked into fills)
+    k = key_from_border(k)
+    # a gyro border only a few px wide is blended by the resample and misses the strict colour test: in the
+    # outermost band of the frame also take loosely magenta pixels (both chroma channels high, bright)
+    # (and right next to a detected border: key blended with dark picture fails the brightness test)
+    lo = np.repeat((U.astype(np.int16) > 700) & (V.astype(np.int16) > 700), 2, axis=1)
+    near = cv2.dilate(k.astype(np.uint8), np.ones((3 * KD, 3 * KD), np.uint8)).astype(bool)
+    lo_rim = np.repeat((U.astype(np.int16) > 550) & (V.astype(np.int16) > 550), 2, axis=1) & (Y.astype(np.int16) > 400) & RIM
+    k = k | (lo & near) | lo_rim
     k = cv2.dilate(k.astype(np.uint8), np.ones((KD, KD), np.uint8))
     return ((1 - k) * 255).astype(np.uint8)
 
@@ -195,11 +215,14 @@ def get(i):
 
 def fill_rect(t, R, Cm, Cinv_p, oY, oU, oV, cur_valid, hole, amemo):
     rw, rh = R[2] - R[0], R[3] - R[1]
-    sub_hole = hole[R[1]:R[3], R[0]:R[2]]
+    # pixels an earlier edge rect already filled (corner overlaps) are kept as they are and act as reference,
+    # instead of being refilled here and leaving a hard straight seam at this rect's border
+    prev = DONE[R[1]:R[3], R[0]:R[2]].copy()
+    sub_hole = hole[R[1]:R[3], R[0]:R[2]] & ~prev
     if not sub_hole.any(): return
     sub_cur = cur_valid[R[1]:R[3], R[0]:R[2]]
     dist = cv2.distanceTransform(sub_cur.astype(np.uint8), cv2.DIST_L2, 5)
-    sub_need = sub_hole | (dist < FEATHER + 2)
+    sub_need = (sub_hole | (dist < FEATHER + 2)) & ~prev
     fY = np.zeros((rh, rw), np.float32); fU = np.zeros((rh, rw // 2), np.float32); fV = np.zeros_like(fU)
     filled = np.zeros((rh, rw), bool)
     cur_core = sub_cur & (dist > 6) & (dist < BAND)
@@ -273,7 +296,7 @@ def fill_rect(t, R, Cm, Cinv_p, oY, oU, oV, cur_valid, hole, amemo):
         if not acc.any(): continue
         # smooth tone harmonisation: the low-frequency difference to what is already there (real image next to the
         # gap, or pieces filled before) is carried into the new piece, so piece boundaries don't show as blocks
-        ref = v & (cur_core | filled)
+        ref = (v & (cur_core | filled)) | (prev & cv2.dilate(v.astype(np.uint8), np.ones((15, 15), np.uint8)).astype(bool))
         if ref.sum() > 200:
             sg = 0.02 * W
             def carry(dst, cur, m):
@@ -291,27 +314,40 @@ def fill_rect(t, R, Cm, Cinv_p, oY, oU, oV, cur_valid, hole, amemo):
         src_lbl[acc] = dk + 100
         stats["px_rejected_inconsistent"] += int((v & unfilled & nearest_bad & sub_hole).sum())
     stats["neighbours_used"] += used
-    if used > 1:
-        # soften seams between pieces borrowed from different frames
+    if used > 1 or (used and prev.any()):
+        # soften seams between pieces borrowed from different frames (and against an earlier rect's fill)
+        src_lbl[prev] = 1
         seam = (cv2.morphologyEx(src_lbl, cv2.MORPH_GRADIENT, np.ones((3, 3), np.uint8)) > 0) & filled
         if seam.any():
             band = cv2.dilate(seam.astype(np.uint8), np.ones((9, 9), np.uint8)).astype(bool) & filled
-            wts = filled.astype(np.float32)
+            wts = (filled | prev).astype(np.float32)
             def soft(p, m):
                 return cv2.GaussianBlur(p * m, (0, 0), 3) / np.maximum(cv2.GaussianBlur(m, (0, 0), 3), 1e-3)
-            fY = np.where(band, soft(fY, wts), fY)
+            pc = prev[:, ::2]
+            fY = np.where(band, soft(np.where(prev, cY, fY), wts), fY)
             bc, wc = band[:, ::2], wts[:, ::2]
-            fU = np.where(bc, soft(fU, wc), fU); fV = np.where(bc, soft(fV, wc), fV)
+            fU = np.where(bc, soft(np.where(pc, cU, fU), wc), fU); fV = np.where(bc, soft(np.where(pc, cV, fV), wc), fV)
     resid = sub_hole & ~filled
     base = sub_cur
     comp_Y = np.where(base, cY, np.where(filled, fY, 0)); compc_ok = (base | filled)[:, ::2]
     comp_U = np.where(compc_ok, np.where(base[:, ::2], cU, fU), 0); comp_V = np.where(compc_ok, np.where(base[:, ::2], cV, fV), 0)
     if a.holes_out:
+        HOLES[R[1]:R[3], R[0]:R[2]] &= ~filled      # an earlier rect's leftover hole that this rect filled
         HOLES[R[1]:R[3], R[0]:R[2]] |= resid
         resid = resid & False
     if resid.any() and a.pp_fill:
         PY, PU, PV = PPF
-        comp_Y = np.where(resid, PY[R[1]:R[3], R[0]:R[2]], comp_Y); rc = resid[:, ::2]
+        pyr = PY[R[1]:R[3], R[0]:R[2]].copy()
+        if cur_core.sum() > 500 and resid.sum() > 500:
+            # the 1080p inpainted fill is upscaled here: restore 4K-level detail + grain to match the real image beside it
+            hpY = lambda x: x - cv2.GaussianBlur(x, (0, 0), 1.5)
+            sr = float(hpY(cY)[cur_core].std()); sf = max(float(hpY(pyr)[resid].std()), 1e-3)
+            g = float(np.clip(sr / sf, 1.0, 2.5)); pyr = pyr + (g - 1) * hpY(pyr)
+            need = np.sqrt(max(sr ** 2 - (sf * g) ** 2, 0.0))
+            if need > 0.5:
+                nz = cv2.GaussianBlur(np.random.randn(*pyr.shape).astype(np.float32), (0, 0), 0.7); nz /= nz.std() + 1e-6
+                pyr = pyr + nz * need
+        comp_Y = np.where(resid, pyr, comp_Y); rc = resid[:, ::2]
         comp_U = np.where(rc, PU[R[1]:R[3], R[0] // 2:R[2] // 2], comp_U); comp_V = np.where(rc, PV[R[1]:R[3], R[0] // 2:R[2] // 2], comp_V)
         filled |= resid
         stats["pp_px"] += int(resid.sum())
@@ -332,6 +368,7 @@ def fill_rect(t, R, Cm, Cinv_p, oY, oU, oV, cur_valid, hole, amemo):
         comp_U = np.where(rc, outs[1], comp_U); comp_V = np.where(rc, outs[2], comp_V)
         filled |= resid
         stats["resid_px"] += int(resid.sum())
+    DONE[R[1]:R[3], R[0]:R[2]] |= filled
     # feathered blend: current frame dominates away from the hole edge
     alpha = np.clip(dist / FEATHER, 0, 1)
     alpha = np.where(filled, alpha, np.where(sub_cur, 1.0, 0.0)).astype(np.float32)
@@ -356,6 +393,17 @@ def load_pp(t):
     cb, cr = (b - y) / 1.8556, (r - y) / 1.5748
     Yp = 64 + 876 * y
     Up = 512 + 896 * (cb[:, 0::2] + cb[:, 1::2]) / 2; Vp = 512 + 896 * (cr[:, 0::2] + cr[:, 1::2]) / 2
+    # safety: key-magenta chroma that slipped into the 1080p fill (older fills had 1 px slivers) is replaced by
+    # the surrounding chroma
+    pink = (Up > 600) & (Vp > 600)
+    if pink.any():
+        pink = cv2.dilate(pink.astype(np.uint8), np.ones((5, 5), np.uint8)).astype(bool)
+        ok = (~pink).astype(np.float32); den = np.maximum(cv2.GaussianBlur(ok, (0, 0), 6), 1e-4)
+        Up = np.where(pink, cv2.GaussianBlur(Up * ok, (0, 0), 6) / den, Up)
+        Vp = np.where(pink, cv2.GaussianBlur(Vp * ok, (0, 0), 6) / den, Vp)
+        py = np.repeat(pink, 2, axis=1)
+        Yp = np.where(py, np.minimum(Yp, cv2.GaussianBlur(Yp * np.repeat(ok, 2, axis=1), (0, 0), 6)
+                                     / np.maximum(cv2.GaussianBlur(np.repeat(ok, 2, axis=1), (0, 0), 6), 1e-4)), Yp)
     return Yp, Up, Vp
 
 
@@ -374,6 +422,7 @@ for t in range(start, end):
     if VAL is not None: cur_valid &= warp_plane(VAL, Mi, full, cv2.INTER_LINEAR, cv2.BORDER_CONSTANT) >= 250
     hole = ~cur_valid
     HOLES = np.zeros((H, W), bool)
+    DONE = np.zeros((H, W), bool)
     PZONE = None
     if a.pp_fill and hole.any(): PPF = load_pp(t)
     if hole.any() and a.bgonly:
@@ -399,6 +448,10 @@ for t in range(start, end):
         for R in rects:
             fill_rect(t, R, Cm, Cinv_p, oY, oU, oV, cur_valid, hole, amemo)
     if a.holes_out:
+        # chroma is per pixel pair (4:2:2): a hole must cover whole pairs (+1 px for chroma upsampling), or the
+        # fill pixel next to a hole pixel keeps the key's chroma -> 1 px magenta slivers on hole sides
+        hp = HOLES[:, 0::2] | HOLES[:, 1::2]
+        HOLES = cv2.dilate(np.repeat(hp, 2, axis=1).astype(np.uint8), np.ones((1, 3), np.uint8)).astype(bool)
         cv2.imwrite(f"{a.holes_out}/{t:05d}.png", HOLES.astype(np.uint8) * 255)
     wr.stdin.write(oY.tobytes()); wr.stdin.write(oU.tobytes()); wr.stdin.write(oV.tobytes())
     if (t - start) % 25 == 0:

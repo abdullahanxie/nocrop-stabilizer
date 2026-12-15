@@ -1,9 +1,16 @@
+# media and intermediates
 *.mov
 *.mp4
+*.MP4
 *.png
 *.jpg
 *.npy
 *.npz
-*.tflite
 *.log
+# working data, outputs, models, third-party checkouts
+work/
+output/
+models/
+third_party/
+shots.json
 __pycache__/

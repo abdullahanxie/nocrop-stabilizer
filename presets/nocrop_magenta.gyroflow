@@ -15,19 +15,19 @@
   "smoothing_params": [
    {
     "name": "smoothness",
-    "value": 0.5
+    "value": 0.7
    },
    {
     "name": "smoothness_pitch",
-    "value": 0.5
+    "value": 0.7
    },
    {
     "name": "smoothness_yaw",
-    "value": 0.5
+    "value": 0.7
    },
    {
     "name": "smoothness_roll",
-    "value": 0.5
+    "value": 0.7
    },
    {
     "name": "per_axis",

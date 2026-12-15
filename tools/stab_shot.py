@@ -1,4 +1,4 @@
-"""No-crop stabilisation of one timeline shot.
+"""No-crop stabilisation of one shot.
 
 Stages (each skipped when its output exists):
   gyro    Gyroflow with the Sony original's gyro + lens + rolling-shutter data, fov 1.0, magenta key borders
@@ -6,25 +6,36 @@ Stages (each skipped when its output exists):
   prep    proxies + border validity, person masks, motion, residual L1 path
   fill    1080p: real pixels from neighbouring frames, remaining holes -> ProPainter
   preview 1080p stabilised preview + side-by-side vs original
-  final   (only with --final) 4K ProRes HQ 10-bit, full source length for Premiere "Replace Footage"
+  final   (only with --final) 4K ProRes HQ 10-bit, exact used cuts
 
-usage: stab_shot.py NAME SOURCE.mov ORIGINAL.MP4 IN-OUT[,IN-OUT...] [--final]
+usage: stab_shot.py NAME SOURCE.mov ORIGINAL.MP4 IN-OUT[,IN-OUT...] [--wb 1.0] [--final] [--upto-prep] [--upto-fill]
+
+  NAME          short name for the shot (working folder name)
+  SOURCE.mov    the clip to stabilise (e.g. your graded ProRes export, full frame)
+  ORIGINAL.MP4  the camera original with embedded gyro data (Sony, GoPro, DJI, Insta360 ...)
+  IN-OUT        the seconds of SOURCE you actually use, e.g. 2.7-9.4,12-36
 """
 import json, math, os, shutil, subprocess, sys, time
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import config
+
+if len(sys.argv) < 5 or sys.argv[1] in ("-h", "--help"):
+    print(__doc__); sys.exit(0)
 
 NAME, SRC, MP4, RANGES = sys.argv[1:5]
 FINAL = "--final" in sys.argv
 ZOOM = 1.03          # constant 3% zoom: hides most gyro borders, leaves little to fill
 WB = float(sys.argv[sys.argv.index("--wb") + 1]) if "--wb" in sys.argv else 1.0   # background weight: 1.0 = lock background, 0.7 for selfies
-ROOT = "D:/stab_work"
-W = f"{ROOT}/{NAME}"
-T = f"{ROOT}/tools"
-PREV_DIR = "D:/stabilized/previews"
-FINAL_DIR = "D:/stabilized/final"
-GYRO = r"C:/Users/raresense/Desktop/stabilize_C0435/rigid_v2/tools/Gyroflow/Gyroflow.exe"
-PPY = r"C:/Users/raresense/stab_tools/venv/Scripts/python.exe"
+WORK = config.WORK                       # per-shot working data (can be another drive)
+W = f"{WORK}/{NAME}"
+T = config.TOOLS
+PREV_DIR = config.PREV_DIR
+FINAL_DIR = config.FINAL_DIR
+GYRO = config.GYROFLOW
+PPY = config.PROPAINTER_PYTHON
 PY = sys.executable
-FONT = "C\\:/Windows/Fonts/arialbd.ttf"
+FONT = config.ffmpeg_font()
 os.makedirs(W, exist_ok=True); os.makedirs(PREV_DIR, exist_ok=True)
 LOG = open(f"{W}/pipeline.log", "a", encoding="utf-8")
 
@@ -87,14 +98,14 @@ def jitter(frames, valid_key=True):
 seg = f"{W}/seg.mov"
 if not os.path.exists(seg):
     mp4 = f"{W}/{os.path.basename(MP4)}"
-    shutil.copy(MP4, mp4)  # Gyroflow writes its project beside the input; originals' drive is read-only
+    shutil.copy(MP4, mp4)  # Gyroflow writes its project beside the input; the originals' folder may be read-only
     off = run([PY, "-I", f"{T}/match_offset.py", SRC, mp4]).strip()
     log("offset check: " + off)
     kv = dict(x.split("=") for x in off.split())
     offset_frames = int(kv["offset_frames"])
     if float(kv["score_head"]) < 0.3:
         log("WARNING weak structural match with the camera original (heavy grade or different framing?) - check geometry")
-    run([GYRO, mp4, "--preset", f"{ROOT}/presets/nocrop_magenta.gyroflow", "--export-project", "2", "-f"])
+    run([GYRO, mp4, "--preset", config.PRESET, "--export-project", "2", "-f"])
     proj = json.load(open(mp4.rsplit(".", 1)[0] + ".gyroflow", encoding="utf-8"))
     vi = proj["video_info"]
     log(f"gyro project: lens {proj['calibration_data'].get('lens_model')} readout {proj['stabilization'].get('frame_readout_time')} ms, original {vi['num_frames']} frames")
@@ -155,7 +166,7 @@ if not os.path.exists(seg):
 if not os.path.exists(f"{W}/valid.npy"):
     log(run([PY, "-I", f"{T}/prep.py", seg, W]).strip())
 if not os.path.exists(f"{W}/masks.npy"):
-    log(run([PY, "-I", f"{T}/seg.py", seg, W, f"{T}/selfie_segmenter.tflite"]).strip().splitlines()[-1])
+    log(run([PY, "-I", f"{T}/seg.py", seg, W, config.SEG_MODEL]).strip().splitlines()[-1])
 if not os.path.exists(f"{W}/motion2.npz"):
     log(run([PY, "-I", f"{T}/motion2.py", W]).strip().splitlines()[-1])
 if not os.path.exists(f"{W}/corr.npy"):
@@ -186,12 +197,12 @@ if not os.path.exists(f"{job}/done"):
     import numpy as np, cv2
     hole_px = [np.count_nonzero(cv2.imread(f"{job}/masks/{f}", 0)) for f in sorted(os.listdir(f"{job}/masks"))]
     frac = np.array(hole_px) / (1920 * 1080)
-    log(f"real-pixel fill done; remaining holes for AI: mean {100 * frac.mean():.2f}% max {100 * frac.max():.2f}% ({int((frac > 0).sum())}/{len(frac)} frames)")
+    log(f"real-pixel fill done; remaining holes for inpainting: mean {100 * frac.mean():.2f}% max {100 * frac.max():.2f}% ({int((frac > 0).sum())}/{len(frac)} frames)")
     open(f"{job}/holes.json", "w").write(json.dumps({"mean": float(frac.mean()), "max": float(frac.max()), "frames": int((frac > 0).sum())}))
     open(f"{job}/done", "w").write("ok")
 
 if "--upto-fill" in sys.argv:
-    log("real-pixel fill ready (stopping before AI fill as requested)"); sys.exit(0)
+    log("real-pixel fill ready (stopping before inpainting as requested)"); sys.exit(0)
 
 holes = json.load(open(f"{job}/holes.json"))
 filled = f"{job}/filled"
@@ -225,36 +236,41 @@ if not os.path.exists(cmp_):
     shutil.rmtree(f"{job}/pp_strips", ignore_errors=True)
 
 # ---------------- final (after approval) ----------------
+# 4K render of exactly the used cuts (contiguous cuts merged), straight into the deliverables: no full-segment
+# intermediate (saves ~18 GB and ~10% render time). Original audio for the same span. Parts are temporary pieces.
 if FINAL:
     os.makedirs(FINAL_DIR, exist_ok=True)
-    stab4k = f"{W}/stab_4k.mov"
-    if not os.path.exists(stab4k):
-        NP = 4
-        edges = [round(i * NSEG / NP) for i in range(NP + 1)]
-        parts, procs = [], []
-        for i in range(NP):
-            part = f"{W}/stab4k_part{i}.mov"; parts.append(part)
-            lg = open(f"{W}/render4k_{i}.log", "w")
-            procs.append(subprocess.Popen([PY, "-I", f"{T}/render.py", seg, W, part, "--w", "3840", "--start", str(edges[i]),
-                                           "--count", str(edges[i + 1] - edges[i]), "--corr", f"{W}/corr.npy", "--bgonly", "--keyed",
-                                           "--noaudio"] + (["--pp_fill", filled] if holes["frames"] else []), stdout=lg, stderr=subprocess.STDOUT))
-        codes = [p.wait() for p in procs]
-        if any(codes):
-            log(f"FAILED 4K render exit codes {codes}"); sys.exit(1)
-        open(f"{W}/parts.txt", "w").write("".join(f"file '{p}'\n" for p in parts))
-        run(["ffmpeg", "-v", "error", "-y", "-f", "concat", "-safe", "0", "-i", f"{W}/parts.txt", "-c", "copy", stab4k])
-        for p in parts: os.remove(p)
-    # full-length deliverable: untouched source frames outside the used range, stabilised frames inside it
-    out = f"{FINAL_DIR}/{os.path.splitext(os.path.basename(SRC))[0]}_STAB.mov"
-    pieces = []
-    if a0 > 0:
-        run(["ffmpeg", "-v", "error", "-y", "-i", SRC, "-frames:v", str(a0), "-map", "0:v:0", "-c", "copy", f"{W}/head.mov"]); pieces.append(f"{W}/head.mov")
-    pieces.append(stab4k)
-    if a1 < nframes:
-        run(["ffmpeg", "-v", "error", "-y", "-ss", f"{a1 / fps:.6f}", "-i", SRC, "-map", "0:v:0", "-c", "copy", f"{W}/tail.mov"]); pieces.append(f"{W}/tail.mov")
-    open(f"{W}/final_parts.txt", "w").write("".join(f"file '{p}'\n" for p in pieces))
-    run(["ffmpeg", "-v", "error", "-y", "-f", "concat", "-safe", "0", "-i", f"{W}/final_parts.txt", "-i", SRC, "-map", "0:v",
-         "-map", "1:a?", "-c", "copy", "-color_primaries", "bt709", "-color_trc", "bt709", "-colorspace", "bt709", out])
-    _, fn = probe(out)
-    log(f"final {out}: {fn} frames (source {nframes}) {'OK' if fn == nframes else 'FRAME COUNT MISMATCH'}")
+    groups = []
+    for c0, c1 in sorted(cuts):
+        # cover every source frame the cut touches (50 fps sequences cut at half source frames)
+        f0, f1 = math.floor(c0 * fps + 1e-6), math.ceil(c1 * fps - 1e-6)
+        if groups and f0 <= groups[-1][1]: groups[-1][1] = max(groups[-1][1], f1)
+        else: groups.append([f0, f1])
+    made = []
+    for gi, (f0, f1) in enumerate(groups):
+        out = f"{FINAL_DIR}/{os.path.splitext(os.path.basename(SRC))[0]}_STAB_{f0}-{f1}.mov"
+        if not os.path.exists(out):
+            NP = int(os.environ.get("STAB_NP", "4")); n = f1 - f0; s0 = f0 - a0   # parallel 4K renders (~4.3 GB RAM each)
+            edges = [s0 + round(i * n / NP) for i in range(NP + 1)]
+            parts, procs = [], []
+            for i in range(NP):
+                part = f"{W}/final{gi}_part{i}.mov"; parts.append(part)
+                lg = open(f"{W}/render4k_{gi}_{i}.log", "w")
+                procs.append(subprocess.Popen([PY, "-I", f"{T}/render.py", seg, W, part, "--w", "3840", "--start", str(edges[i]),
+                                               "--count", str(edges[i + 1] - edges[i]), "--corr", f"{W}/corr.npy", "--bgonly", "--keyed",
+                                               "--noaudio"] + (["--pp_fill", filled] if holes["frames"] else []), stdout=lg, stderr=subprocess.STDOUT))
+            codes = [p_.wait() for p_ in procs]
+            if any(codes):
+                log(f"FAILED 4K render exit codes {codes}"); sys.exit(1)
+            open(f"{W}/parts.txt", "w").write("".join(f"file '{p_}'\n" for p_ in parts))
+            tmp = out[:-4] + ".partial.mov"
+            run(["ffmpeg", "-v", "error", "-y", "-f", "concat", "-safe", "0", "-i", f"{W}/parts.txt", "-ss", f"{f0 / fps:.6f}", "-i", SRC,
+                 "-map", "0:v:0", "-map", "1:a?", "-t", f"{n / fps:.6f}", "-c", "copy",
+                 "-color_primaries", "bt709", "-color_trc", "bt709", "-colorspace", "bt709", tmp])
+            os.replace(tmp, out)
+            for p_ in parts: os.remove(p_)
+        _, fn = probe(out)
+        log(f"final {out}: {fn} frames (cut {f1 - f0}) {'OK' if fn == f1 - f0 else 'FRAME COUNT MISMATCH'}")
+        made.append({"file": out, "src_in_frame": f0, "src_out_frame": f1, "fps": fps})
+    json.dump({"source": SRC, "outputs": made}, open(f"{W}/final_outputs.json", "w"), indent=1)
 log("done")

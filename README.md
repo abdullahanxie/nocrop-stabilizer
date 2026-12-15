@@ -1,138 +1,235 @@
-# No-crop video stabilisation pipeline
+<div align="center">
 
-Stabilises handheld / on-bike shots from the Skardu edit (Premiere project
-`C:\Users\raresense\Downloads\edit.prproj`) while keeping the full frame. It
-removes shake and rolling-shutter wobble and fills the exposed borders instead of
-zooming in.
+# No-Crop Stabilizer
 
-Everything runs locally on this PC: Gyroflow, ProPainter on the RTX 3090,
-MediaPipe and OpenCV. Nothing is uploaded.
+**Stabilise handheld and on-bike footage without cropping the frame.**
 
-## Folders
+Gyro stabilisation removes the shake and rolling-shutter wobble. The borders it exposes
+are rebuilt from real pixels in neighbouring frames, so you keep the full frame you shot.
 
-| Path | What |
+![Python](https://img.shields.io/badge/python-3.10%2B-3776AB?logo=python&logoColor=white)
+![Gyroflow](https://img.shields.io/badge/Gyroflow-1.6%2B-1f6feb)
+![Output](https://img.shields.io/badge/output-4K%20ProRes%20422%20HQ%2010--bit-444)
+![License](https://img.shields.io/badge/license-MIT-green)
+
+<img src="docs/demo_bike.gif" width="100%" alt="On-bike shot: original vs stabilised, full frame">
+
+</div>
+
+---
+
+## Why
+
+Most stabilisers zoom in to hide the moving edges, usually by 10–40 %. That throws away
+resolution and framing. Image-only stabilisers also can't fix rolling-shutter wobble,
+because the wobble happens *inside* each frame.
+
+This pipeline:
+
+- uses the **gyro data recorded by the camera** to remove rotation shake and rolling-shutter wobble;
+- uses a **constant 3 % zoom** at most, instead of a large crop;
+- **fills the exposed borders with real pixels** borrowed from neighbouring frames;
+- leaves only the small gaps that no frame ever saw to video inpainting.
+
+| | Before | After |
+|---|---|---|
+| Pylons, handheld (frame-to-frame jitter score) | 15.8 | **1.8** |
+| On-bike, helmet (frame-to-frame jitter score) | 21.2 | **10.7** |
+| Frame size kept | 100 % | **97 %** (fixed 3 % zoom) |
+
+*The scores come from `tools/shake_rank.py` on the clips shown here. The bike shot keeps
+its intended forward motion and only loses the shake.*
+
+<table>
+<tr>
+<td><img src="docs/demo_pylons.gif" alt="Handheld pylon shot, original vs stabilised"></td>
+</tr>
+<tr>
+<td><img src="docs/demo_walk.gif" alt="Walking follow shot, original vs stabilised"></td>
+</tr>
+</table>
+
+---
+
+## How it works
+
+```
+camera original (gyro) ──┐
+                         ├─► 1. Gyroflow ─► 2. analysis ─► 3. real-pixel fill ─► 4. inpaint leftovers ─► 5. preview / 4K final
+graded clip (your edit) ─┘
+```
+
+1. **Gyro stabilisation (Gyroflow CLI).**
+   - The project is built from the camera original. That gives it the gyro data, the lens
+     profile and the rolling-shutter readout time.
+   - The project is then pointed at your graded clip and trimmed to the range you use.
+   - It renders at fov 1.0 (no zoom). Exposed borders are painted with a magenta key so
+     later stages know exactly which pixels are missing.
+   - The offset between the graded clip and the original is found automatically.
+     `match_offset.py` uses structural matching that ignores the colour grade.
+2. **Analysis.**
+   - `prep.py` makes 960×540 proxies and per-frame border masks from the key.
+   - `seg.py` makes person masks with the MediaPipe selfie segmenter.
+   - `motion2.py` tracks background and subject motion separately.
+   - `path.py` computes a residual L1-optimal camera path (Grundmann et al., 2011).
+3. **Real-pixel border fill** (`render.py`). Every exposed border pixel is taken from a
+   neighbouring frame (up to ±15 frames). On top of that:
+   - Each edge gets its own homography, so near-ground parallax lines up.
+   - A greedy source choice keeps seams to a minimum.
+   - Exposure is matched for luma and chroma.
+   - A brightness-aware consistency check rejects misaligned patches.
+   - Low-frequency tone harmonisation stops borrowed sky or walls from showing as blocks.
+   - People are never filled with borrowed background.
+4. **Inpaint what is left** (`pp_strips.py`).
+   - [ProPainter](https://github.com/sczhou/ProPainter) runs only on the edge strips that
+     still have holes, in overlapping time chunks. That keeps 1080p detail and needs much
+     less GPU memory than full frames.
+   - The result is pasted back only inside the holes, then tone-, sharpness- and
+     grain-matched to the real pixels around it.
+   - `magclean.py` removes thin key-colour lines that can survive at hole edges.
+5. **Output.**
+   - A 1080p preview and an original-vs-stabilised side-by-side.
+   - After you approve the preview, the **4K ProRes 422 HQ 10-bit** final is rendered
+     straight from the gyro render. It stays in native `yuv422p10le` with a single
+     Lanczos resample, and includes the original audio for the same span.
+
+Every stage is skipped when its output already exists, so a crashed or interrupted shot
+resumes where it stopped.
+
+---
+
+## Requirements
+
+| What | Notes |
 |---|---|
-| `D:\stab_work\tools\` | All pipeline code (described below). |
-| `D:\stab_work\presets\nocrop_magenta.gyroflow` | Gyroflow preset: no zoom (fov 1.0), magenta key background. |
-| `D:\stab_work\<SHOT>\` | Per-shot working folder: `seg.mov`, analysis `.npy`, `fill1080\`, `pipeline.log`. |
-| `D:\stabilized\previews\` | 1080p previews and original-vs-stabilised side-by-sides. |
-| `D:\stabilized\final\` | Final 4K ProRes 422 HQ 10-bit files (`<source name>_STAB.mov`), made after approval. |
-| `C:\Users\raresense\stab_tools\` | ProPainter repo and its Python venv (PyTorch + CUDA). |
-| `C:\Users\raresense\Desktop\stabilize_C0435\rigid_v2\tools\Gyroflow\Gyroflow.exe` | Gyroflow 1.6.3, CLI used by the pipeline. |
-| Camera originals with gyro data | `F:\abdullah data\skardu\SKARDU\CLIP\Cxxxx.MP4` and `F:\abdullah data\skardu\data\CLIP\` (C0491–C0496). |
+| Python 3.10+ | `pip install -r requirements.txt` |
+| [FFmpeg](https://ffmpeg.org/) | `ffmpeg` and `ffprobe` on `PATH` |
+| [Gyroflow](https://gyroflow.xyz/) 1.6+ | the CLI executable; set `GYROFLOW` if it is not on `PATH` |
+| [ProPainter](https://github.com/sczhou/ProPainter) | only for leftover holes; NVIDIA GPU recommended (tested on an RTX 3090, 24 GB) |
+| MediaPipe selfie segmenter | `selfie_segmenter.tflite`, see setup below |
+| Camera originals **with gyro data** | tested with Sony A7 IV; any camera Gyroflow supports should work |
 
-F: is read-only for the tools, so camera originals are copied to the shot folder
-while Gyroflow reads them, then deleted.
+## Setup
 
-## How one shot is processed (`tools/stab_shot.py`)
+```bash
+git clone https://github.com/abdullahanxie/nocrop-stabilizer.git
+cd nocrop-stabilizer
+pip install -r requirements.txt
 
-```
-stab_shot.py NAME SOURCE.mov ORIGINAL.MP4 IN-OUT[,IN-OUT...] [--final] [--upto-prep] [--upto-fill]
-```
+# person segmentation model
+mkdir models
+curl -L -o models/selfie_segmenter.tflite https://storage.googleapis.com/mediapipe-models/image_segmenter/selfie_segmenter/float16/latest/selfie_segmenter.tflite
 
-Each stage is skipped if its output already exists, so a shot can be re-run after
-a crash or after deleting one stage's output.
-
-1. **Range.** Only the part the timeline uses, plus 1 s of handle on each side, is
-   processed. Cut times come from the Premiere project.
-2. **Offset check** (`match_offset.py`). Finds where the graded ProRes clip starts
-   inside the camera original, using structural Laplacian matching that ignores
-   the colour grade. If the offset isn't 0, both gyro-offset signs are test-rendered
-   and the steadier one is kept.
-3. **Gyro stabilisation** (Gyroflow CLI).
-   - Gyroflow first builds a project from the Sony original, so it gets the gyro
-     data, the official Sony lens profile (per-clip focal length) and the
-     rolling-shutter readout time (about 26.7 ms on the A7 IV).
-   - The project is then pointed at the graded ProRes clip, trimmed to the range,
-     with fov 1.0 (no zoom). Exposed borders are filled with a magenta key
-     (Y 942 / U 962 / V 962 in 10-bit).
-   - This step removes camera rotation shake **and rolling-shutter wobble**.
-   - Output: `seg.mov`, 4K ProRes HQ.
-4. **Analysis.**
-   - `prep.py`: 960x540 proxies plus per-frame border validity, from the key.
-   - `seg.py`: person masks, using the MediaPipe selfie segmenter.
-   - `motion2.py`: background and subject motion tracked separately (borders excluded).
-   - `path.py`: residual L1-optimal camera path (Grundmann et al. 2011, the YouTube
-     stabiliser). The correction is limited to 3%. Weighting is 100% background
-     (the locked gimbal look) for bike, landscape and follow shots, and 70%
-     background / 30% subject for selfie shots (`SELFIE` in `batch.py`, `--wb`),
-     which calms face bob. A constant **3% zoom** hides most gyro borders.
-5. **Real-pixel border fill, 1080p** (`render.py --bgonly --keyed --holes_out`, 6
-   processes).
-   - Exposed border pixels are copied from neighbouring frames (up to ±15).
-   - Each edge is aligned with a homography fitted to features near that edge, so
-     near-ground parallax is handled.
-   - Greedy source choice: the neighbour that covers the most of the gap is used
-     first, so there are few seams.
-   - Exposure is matched (luma gain, chroma offset).
-   - **Consistency check:** borrowed pixels must match the real image next to the
-     gap. The threshold is brightness-aware (strict in shadows), so misaligned
-     dark patches are rejected.
-   - **Smooth tone harmonisation:** the low-frequency difference between each borrowed
-     piece and what's next to it (real image, or pieces filled earlier) is carried into
-     the piece, so borrowed sky and walls don't show as lighter or darker blocks.
-   - Seams between pieces from different frames are softened.
-   - The person zone (extrapolated past the edge) never gets borrowed background.
-   - Whatever is still missing is written as hole masks.
-6. **AI border fill** (`pp_strips.py`, ProPainter, ICCV 2023).
-   - Runs only on the edge strips that contain holes, sized per ~3 s chunk. That
-     uses much less GPU memory than full frames and keeps 1080p detail.
-   - Chunks cross-fade, and results are pasted back only inside the hole masks.
-   - The AI fill is tone-matched to the real pixels around each hole (it compares the
-     low-passed real pixels just outside with the AI pixels just inside).
-7. **Preview.** `D:\stabilized\previews\<SHOT>_stabilized_preview_1080p.mp4` and
-   `<SHOT>_compare_original_vs_stabilized.mp4`.
-8. **Final** (`--final`, after approval).
-   - `render.py --w 3840` redoes the warp and the real-pixel fill at full 4K
-     directly from `seg.mov`, in native yuv422p10le with no colour conversion,
-     using a single Lanczos resample.
-   - Remaining holes take the ProPainter 1080p result, upscaled and converted to
-     BT.709 10-bit.
-   - The deliverable is **full source length**: original frames outside the
-     processed range and stabilised frames inside it, with the original audio
-     copied. In Premiere: right-click the clip → **Replace Footage**, and the
-     cuts stay in place.
-
-## Batch run (`tools/batch.py`)
-
-```
-python -I D:\stab_work\tools\batch.py cpu    # gyro + analysis + real-pixel fill, shot after shot
-python -I D:\stab_work\tools\batch.py gpu    # ProPainter + preview, as each shot's fill finishes
+# ProPainter (its own environment with PyTorch + CUDA is recommended)
+git clone https://github.com/sczhou/ProPainter third_party/ProPainter
+# follow ProPainter's install guide, then point PROPAINTER_PYTHON at that environment's python
 ```
 
-The shot list (source file, camera original, timeline cuts) is in `SHOTS` inside
-`batch.py`. `tools/refill.py` redoes real-pixel fills ahead of the GPU queue
-after a fill-code change. `tools/rerun.py` waits for both workers to finish, then redoes a list
-of shots from their fill stage onward (`REDO`). Use it after changing the fill
-code. Logs: `D:\stab_work\batch_cpu.log`, `batch_gpu.log`, and each shot's
-`pipeline.log`.
+### Configuration
 
-## Source-file notes (important)
+All paths have defaults inside the repo. Override them with environment variables:
 
-- The timeline copies of **C0416, C0415 and C0471** (`D:\RE\...`) were already
-  stabilised with a crop zoom (1.17x / 1.37x / 1.27x). The pipeline uses the
-  uncropped `F:\New folder\` versions instead. Their grade can differ slightly
-  from the D:\RE exports.
-- C0422, C0423 and C0445 use the `D:\RE` copies, which are verified full frame
-  (scale 1.000 against the camera original).
-- `tools/geom_check.py CLIP ORIGINAL FRAME` measures scale, rotation and shift
-  between a clip and its camera original. Use it to spot pre-cropped exports.
+| Variable | Default | What |
+|---|---|---|
+| `GYROFLOW` | `gyroflow` | Gyroflow CLI executable |
+| `PROPAINTER_DIR` | `third_party/ProPainter` | ProPainter checkout |
+| `PROPAINTER_PYTHON` | current python | Python of the ProPainter environment |
+| `STAB_WORK` | `work/` | per-shot working data (fast disk; the 4K ProRes gyro render alone is ~5 GB per minute) |
+| `STAB_PREV` | `output/previews/` | 1080p previews and comparisons |
+| `STAB_FINAL` | `output/final/` | 4K ProRes finals |
+| `STAB_SEG_MODEL` | `models/selfie_segmenter.tflite` | segmentation model |
+| `STAB_FONT` | system Arial / DejaVu | label font for the comparison video |
+| `STAB_NP` | `4` | parallel 4K render processes (~4.3 GB RAM each) |
 
-## Known limits
+---
 
-- Motion blur already recorded during jolts stays.
-- Areas no frame ever saw (start or end of a shot, fast whips) are invented by
-  ProPainter and are softer than real detail.
-- ProPainter can't run at 4K on 24 GB, so its fill is made at 1080p and upscaled.
-  It's used only inside the remaining holes.
+## Usage
 
-## Tuning knobs
+### One shot
+
+```bash
+python tools/stab_shot.py NAME SOURCE.mov ORIGINAL.MP4 IN-OUT[,IN-OUT...] [--wb 1.0] [--final]
+```
+
+| Argument | Meaning |
+|---|---|
+| `NAME` | short name, used for the working folder and output files |
+| `SOURCE.mov` | the clip to stabilise, e.g. your graded full-frame export |
+| `ORIGINAL.MP4` | the camera original that contains the gyro data |
+| `IN-OUT` | seconds of `SOURCE` you actually use, e.g. `2.7-9.4,12-36`; only that range (+1 s handles) is processed |
+| `--wb` | background weight. `1.0` locks the background (bike, landscape, follow shots); `0.85` also calms face bob in selfie shots |
+| `--final` | render the 4K finals of the used cuts after you have checked the preview |
+| `--upto-prep`, `--upto-fill` | stop after analysis / after the real-pixel fill |
+
+Example:
+
+```bash
+python tools/stab_shot.py bike_road footage/graded/bike_road.mov footage/camera/C0416.MP4 0-3.36
+# check output/previews/bike_road_compare_original_vs_stabilized.mp4, then:
+python tools/stab_shot.py bike_road footage/graded/bike_road.mov footage/camera/C0416.MP4 0-3.36 --final
+```
+
+### Many shots
+
+Copy `shots.example.json`, list your shots, and run the CPU and GPU workers side by side.
+The GPU worker picks up each shot as soon as its fill is done.
+
+```bash
+python tools/batch.py shots.json cpu        # terminal 1: gyro + analysis + real-pixel fill
+python tools/batch.py shots.json gpu        # terminal 2: inpainting + previews
+python tools/batch.py shots.json gpu --final            # 4K finals after review
+python tools/batch.py shots.json cpu --only=bike_road   # just one shot
+```
+
+### Helper tools
+
+| Tool | What it does |
+|---|---|
+| `tools/shake_rank.py VIDEO[@START-END] ...` | ranks clips by shake; use it to pick shots or compare before/after |
+| `tools/geom_check.py CLIP ORIGINAL FRAME` | measures scale, rotation and shift between an export and its camera original, to spot pre-cropped exports |
+| `tools/match_offset.py CLIP ORIGINAL` | finds where a graded clip starts inside the camera original |
+| `tools/magclean.py SHOT ...` | cleans thin key-colour lines from filled 1080p frames (backs up changed frames) |
+
+---
+
+## Tips and limits
+
+- **Use a full-frame export as `SOURCE`.** If the clip was already stabilised or cropped
+  in the editor, the gyro no longer matches. `geom_check.py` shows the scale against the
+  original.
+- **Motion blur stays.** Blur recorded during hard jolts can't be removed by any stabiliser.
+- **Areas no frame ever saw** (the very start of a shot, fast whip pans) come from
+  inpainting and are softer than real detail.
+- **ProPainter runs at 1080p.** Its fill is upscaled for 4K and used only inside the
+  remaining holes, usually a few percent of the frame at the edges.
+- **Smoothness.** The preset uses Gyroflow smoothness 0.7. Higher values remove more
+  sway but expose larger borders to fill.
+
+## Tuning
 
 | Knob | Where | Default |
 |---|---|---|
-| Output zoom | `ZOOM` in `stab_shot.py` | 1.03 (3%) |
-| Background / subject weight | `stab_shot.py --wb` | 1.0, or 0.7 for selfie shots |
-| Residual correction bound | `path.py` arg 2 | 0.03 |
-| Neighbour search range | `render.py --K` | 15 frames |
-| Consistency threshold | `ERR_THR` and the brightness-aware `thr` in `render.py` | 30 / shadows ~6 (10-bit code values) |
-| Gyro smoothness | `smoothing_params` in the preset | 0.5 |
+| Output zoom | `ZOOM` in `tools/stab_shot.py` | `1.03` (3 %) |
+| Background / subject weight | `--wb` | `1.0` (`0.85` for selfies) |
+| Residual correction bound | `path.py` argument 2 | `0.03` |
+| Neighbour search range | `render.py --K` | `15` frames |
+| Consistency threshold | `ERR_THR` and `thr` in `render.py` | `30` / ~`6` in shadows (10-bit code values) |
+| Gyro smoothness | `smoothing_params` in `presets/nocrop_magenta.gyroflow` | `0.7` |
+
+---
+
+## Credits
+
+- [Gyroflow](https://github.com/gyroflow/gyroflow): gyro stabilisation, lens profiles, rolling-shutter correction (GPL-3.0)
+- [ProPainter](https://github.com/sczhou/ProPainter) (Zhou et al., ICCV 2023): video inpainting (NTU S-Lab License 1.0, **non-commercial**)
+- [MediaPipe](https://github.com/google/mediapipe): selfie segmenter (Apache-2.0)
+- M. Grundmann, V. Kwatra, I. Essa. *Auto-Directed Video Stabilization with Robust L1 Optimal Camera Paths.* CVPR 2011.
+
+These tools are called as separate programs and are not bundled here. Their own licences
+apply. ProPainter's licence does not allow commercial use, so check it before using
+this pipeline for paid work.
+
+## License
+
+The code in this repository is released under the [MIT License](LICENSE).
+The demo footage in `docs/` is © abdullahanxie. Please don't reuse it.

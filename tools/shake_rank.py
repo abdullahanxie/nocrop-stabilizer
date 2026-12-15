@@ -1,3 +1,8 @@
+"""Measure how shaky clips are (frame-to-frame jitter of the dominant motion), to decide which shots need stabilising
+or to compare before/after.
+
+usage: shake_rank.py VIDEO[@START-END] [VIDEO[@START-END] ...]     (seconds; default: first 12 s)
+"""
 import sys, subprocess, numpy as np, cv2
 W, H = 480, 270
 def shake(p, a, b):
@@ -13,12 +18,16 @@ def shake(p, a, b):
         if A is not None: d.append([A[0, 2], A[1, 2], np.degrees(np.arctan2(A[1, 0], A[0, 0]))])
     d = np.array(d); acc = np.abs(np.diff(d, axis=0)).mean(0)
     return acc
-shots = [("C0416", "F:/New folder/V1-0060_C0416.mov", 0, 3.36), ("C0415", "F:/New folder/V1-0059_C0415.mov", 0, 3.84),
-         ("C0422", "D:/RE/V1-0063_C0422.mov", 0, 5.36), ("C0423", "D:/RE/V1-0064_C0423.mov", 0, 2.88),
-         ("C0435", "F:/New folder/V1-0079_C0435.mov", 2.72, 36.04), ("C0438", "F:/New folder/V1-0083_C0438.mov", 2.44, 40.08),
-         ("C0445", "D:/RE/a/V1-0087_C0445.mov", 11.72, 47.1), ("C0471", "F:/New folder/V1-0103_C0471.mov", 0, 11.94),
-         ("C0476", "F:/New folder/V1-0108_C0476.mov", 1.32, 12.18)]
-for name, p, a, b in shots:
+shots = []
+for arg in sys.argv[1:]:
+    p, _, rng = arg.partition("@")
+    a, b = (float(x) for x in rng.split("-")) if rng else (0.0, 12.0)
+    shots.append((p, a, b))
+if not shots:
+    print(__doc__); sys.exit(0)
+res = []
+for p, a, b in shots:
     acc = shake(p, a, min(b, a + 12))
-    subprocess.run(["ffmpeg", "-v", "error", "-y", "-ss", str(a + 1), "-i", p, "-vf", "scale=320:-1,drawtext=fontfile='C\:/Windows/Fonts/arialbd.ttf':text='" + name + "':x=8:y=8:fontsize=28:fontcolor=yellow:box=1:boxcolor=black@0.6", "-frames:v", "1", f"thumb_{name}.jpg"])
-    print(f"{name}: jitter x {acc[0]:5.2f} y {acc[1]:5.2f} px/frame (@480w)  rot {acc[2]:.3f} deg   score {acc[0]+acc[1]+20*acc[2]:5.2f}")
+    res.append((acc[0] + acc[1] + 20 * acc[2], p, acc))
+for score, p, acc in sorted(res, reverse=True):
+    print(f"score {score:6.2f}  jitter x {acc[0]:5.2f} y {acc[1]:5.2f} px/frame (@480w)  rot {acc[2]:.3f} deg  {p}")

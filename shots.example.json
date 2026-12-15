@@ -1,0 +1,18 @@
+{
+  "shots": [
+    {
+      "name": "bike_road",
+      "source": "D:/footage/graded/bike_road.mov",
+      "original": "D:/footage/camera/C0416.MP4",
+      "cuts": "0-3.36",
+      "background_weight": 1.0
+    },
+    {
+      "name": "walk_selfie",
+      "source": "D:/footage/graded/walk_selfie.mov",
+      "original": "D:/footage/camera/C0435.MP4",
+      "cuts": "2.72-9.44,11.96-36.04",
+      "background_weight": 0.85
+    }
+  ]
+}
